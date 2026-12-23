@@ -50,6 +50,8 @@ const state = {
   role: '',
   configured: false,
   cap: null,
+  rebooting: false, // the configure run sent its final reboot
+  runningStep: '',  // label of the configure step in progress, for disconnect messages
 };
 
 // --- navigation -----------------------------------------------------------
@@ -171,7 +173,6 @@ function mono(text) {
 function applyBoardFilter() {
   const q = $('#board-filter').value.trim().toLowerCase();
   const select = $('#board');
-  const chosen = select.value;
   let shown = 0;
   let total = 0;
   for (const opt of select.options) {
@@ -182,16 +183,51 @@ function applyBoardFilter() {
     if (hit) shown += 1;
   }
   const count = $('#board-filter-count');
-  if (!q) count.textContent = `${total} boards. Type to narrow the list.`;
+  if (!q) count.textContent = `${total} boards. Type to search, or pick from the list below.`;
   else if (shown === 0) count.textContent = `Nothing matches "${$('#board-filter').value.trim()}".`;
-  else count.textContent = shown === 1 ? '1 board matches.' : `${shown} boards match.`;
+  else count.textContent = shown === 1 ? '1 board matches. Click it or press Enter.' : `${shown} boards match. Click one, or press Enter for the first.`;
+  // Typing only narrows the choices; picking is a click, Enter, or the
+  // dropdown, so the board never changes behind someone's back.
+  renderBoardMatches(q);
+}
 
-  // If the selection was filtered away, fall to the first visible one.
-  const current = [...select.options].find((o) => o.value === chosen);
-  if (q && shown && (!current || current.hidden)) {
-    const first = [...select.options].find((o) => o.value && !o.hidden);
-    if (first) { select.value = first.value; onRadioChoiceChanged(); }
+const MAX_MATCHES = 8;
+
+/** The clickable matches under the search box; the select stays the source of truth. */
+function renderBoardMatches(q) {
+  const list = $('#board-matches');
+  if (!list) return;
+  const select = $('#board');
+  const hits = q ? [...select.options].filter((o) => o.value && !o.hidden) : [];
+  list.replaceChildren(...hits.slice(0, MAX_MATCHES).map((opt) => {
+    const li = document.createElement('li');
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.dataset.board = opt.value;
+    const maker = opt.parentElement?.label;
+    button.append(Object.assign(document.createElement('strong'), { textContent: opt.textContent }));
+    if (maker && !opt.textContent.toLowerCase().startsWith(maker.toLowerCase())) {
+      button.append(' ', Object.assign(document.createElement('span'), { className: 'muted', textContent: maker }));
+    }
+    if (opt.value === select.value) button.setAttribute('aria-current', 'true');
+    li.append(button);
+    return li;
+  }));
+  if (hits.length > MAX_MATCHES) {
+    const li = document.createElement('li');
+    li.className = 'muted';
+    li.textContent = `${hits.length - MAX_MATCHES} more in the list below.`;
+    list.append(li);
   }
+  list.hidden = hits.length === 0;
+}
+
+function pickBoard(id) {
+  const select = $('#board');
+  if (!id || select.value === id) { renderBoardMatches($('#board-filter').value.trim().toLowerCase()); return; }
+  select.value = id;
+  onRadioChoiceChanged();
+  renderBoardMatches($('#board-filter').value.trim().toLowerCase());
 }
 
 function renderBoards() {
@@ -687,7 +723,8 @@ async function connectBle() {
   try {
     transport = await BleTransport.request();
   } catch (err) {
-    if (err.name !== 'NotFoundError') fail(err.message);
+    const why = BleTransport.explainRequestError(err, { ...state.cap, ua: navigator.userAgent });
+    if (why) fail(why);
     return;
   }
 
@@ -713,6 +750,8 @@ async function connectBle() {
 
 function adopt(transport, found) {
   Object.assign(state, {
+    configured: false, // a new connection starts a new run
+    rebooting: false,
     transport,
     kind: found.kind,
     client: found.client,
@@ -733,9 +772,13 @@ function adopt(transport, found) {
 }
 
 function handleDisconnect() {
-  if (state.step === STEP.done) return; // finished; the radio rebooting is expected
+  if (state.step === STEP.done || state.configured) return; // finished; our own hang-up or reboot
+  if (state.rebooting) return;          // the configure run's own final reboot
+  const during = state.step === STEP.configure && state.runningStep;
   state.transport = state.client = null;
-  fail('The radio disconnected. Plug it back in and start again.');
+  fail(during
+    ? `The radio disconnected during "${state.runningStep}". Anything before that step was saved. Plug it back in, reconnect and press Configure again; steps already done are harmless to repeat.`
+    : 'The radio disconnected. Plug it back in and start again.');
   goto(STEP.connect);
 }
 
@@ -909,6 +952,7 @@ function applyCapability(cap) {
 }
 
 function renderProgress(results) {
+  state.runningStep = results.find((r) => r.status === 'running')?.label ?? '';
   $('#progress-list').innerHTML = results
     .map((r) => `
       <li class="is-${r.status}">
@@ -943,7 +987,7 @@ async function apply() {
 
   const steps = state.kind === 'companion'
     ? planCompanion(state.client, { ...inputs, selfInfo: state.selfInfo, profile: PROFILE })
-    : planRepeater(state.client, { ...inputs, profile: PROFILE, regions: $('#regions-enabled').checked });
+    : planRepeater(state.client, { ...inputs, profile: PROFILE, regions: $('#regions-enabled').checked, onReboot: () => { state.rebooting = true; } });
 
   try {
     finish(await runPlan(steps, renderProgress), inputs);
@@ -970,6 +1014,9 @@ function finish(results, inputs) {
   state.configured = true;
   goto(STEP.done);
   // Release the port so the MeshCore app can connect to the radio next.
+  // goto() renders on the next hashchange, so the step is not "done" yet
+  // when Bluetooth reports this hang-up; silence the handler first.
+  if (state.transport) state.transport.onDisconnect = () => {};
   state.transport?.close().catch(() => {});
 }
 
@@ -1030,6 +1077,17 @@ renderOfficialCard();
 
 $('#board').addEventListener('change', onRadioChoiceChanged);
 $('#board-filter').addEventListener('input', applyBoardFilter);
+$('#board-filter').addEventListener('keydown', (e) => {
+  if (e.key !== 'Enter') return;
+  e.preventDefault();
+  const first = $('#board-matches')?.querySelector('button[data-board]');
+  if (first) pickBoard(first.dataset.board);
+});
+$('#board-matches')?.addEventListener('click', (e) => {
+  const button = e.target.closest('button[data-board]');
+  if (button) pickBoard(button.dataset.board);
+});
+$('#board').addEventListener('change', () => renderBoardMatches($('#board-filter').value.trim().toLowerCase()));
 $$('input[name="role"], input[name="install"]').forEach((el) => el.addEventListener('change', onRadioChoiceChanged));
 $('#version').addEventListener('change', () => {
   state.release = state.releases.find((r) => r.tag === $('#version').value) ?? null;

@@ -64,11 +64,12 @@
 
     <div id="catalogue-error" role="alert" hidden></div>
 
-    <p class="field">
+    <div class="field">
       <label for="board-filter">Find a board</label>
       <input id="board-filter" type="search" autocomplete="off" spellcheck="false" placeholder="T114, heltec, xiao…" aria-describedby="board-filter-hint">
       <span class="hint" id="board-filter-hint"><span id="board-filter-count"></span></span>
-    </p>
+      <ul class="board-matches" id="board-matches" aria-label="Matching boards" hidden></ul>
+    </div>
 
     <p class="field">
       <label for="board">Board</label>
